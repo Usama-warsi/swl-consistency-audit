@@ -628,6 +628,9 @@ class SWL_Audit_Engine {
         $name    = get_option('swl_direct_email_sender_name', get_bloginfo('name'));
         $from    = get_option('swl_direct_email_sender_email', get_bloginfo('admin_email'));
 
+        // Preheader for better inbox preview
+        $preheader = wp_trim_words(strip_tags($content), 20);
+
         // Add filters to force headers (Sometimes $headers array is ignored by strict servers)
         add_filter('wp_mail_from', function() use ($from) { return $from; });
         add_filter('wp_mail_from_name', function() use ($name) { return $name; });
@@ -637,11 +640,85 @@ class SWL_Audit_Engine {
             "From: $name <$from>"
         ];
 
-        // Wrap content in a basic HTML structure for better email compatibility
+        // Logic to fetch Global Colors from WordPress (Block Editor / Global Styles)
+        $palette = function_exists('wp_get_global_settings') ? wp_get_global_settings(['color', 'palette']) : [];
+        $theme_palette = isset($palette['theme']) ? $palette['theme'] : [];
+        $custom_palette = isset($palette['custom']) ? $palette['custom'] : [];
+        $all_colors = array_merge($theme_palette, $custom_palette);
+
+        // Helper to find color by slug
+        $find_color = function($slug, $fallback) use ($all_colors) {
+            foreach ($all_colors as $color) {
+                if (isset($color['slug']) && $color['slug'] === $slug) return $color['color'];
+            }
+            return $fallback;
+        };
+
+        // Standard WordPress admin color palette as fallback
+        $primary_color   = $find_color('primary', '#2271b1'); // Try 'primary' slug else WP Blue
+        $bg_color       = '#f0f0f1'; // WP Background
+        $header_bg      = '#fff'; // User requested light background for dark logo
+        $container_bg   = '#ffffff';
+        $text_color      = '#1d2327'; // WP Text
+        $muted_color     = '#646970'; // WP Muted Text
+        $border_color    = '#dcdcde'; // WP Border
+
+        // Fetch Site Logo
+        $logo_id = get_theme_mod('custom_logo');
+        $logo_url = $logo_id ? wp_get_attachment_image_url($logo_id, 'full') : '';
+        $site_name = get_bloginfo('name');
+
+        // Wrap content in a premium HTML structure
         $html_content = "
-        <div style='font-family: sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto;'>
-            $content
-        </div>";
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+    <meta charset='UTF-8'>
+    <meta name='viewport' content='width=device-width, initial-scale=1.0'>
+    <title>$subject</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap');
+        body { margin: 0; padding: 0; background-color: $bg_color; font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+        .email-wrapper { width: 100%; table-layout: fixed; background-color: $bg_color; padding-bottom: 40px; }
+        .email-container { max-width: 600px; margin: 0 auto; background-color: $container_bg; border-radius: 12px; overflow: hidden; margin-top: 40px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
+        .email-header { background-color: $header_bg; padding: 45px 30px; text-align: center; color: $text_color; border-bottom: 1px solid $border_color; }
+        .email-header img { max-width: 200px; height: auto; margin-bottom: 25px; }
+        .email-header h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -0.5px; }
+        .email-body { padding: 40px 35px; line-height: 1.7; color: $text_color; font-size: 16px; }
+        .email-body h2 { color: $primary_color; font-size: 20px; margin-top: 30px; margin-bottom: 15px; border-bottom: 2px solid $bg_color; padding-bottom: 8px; }
+        .email-footer { text-align: center; padding: 30px; font-size: 13px; color: $muted_color; }
+        .email-footer p { margin: 5px 0; }
+        .preheader { display: none; max-height: 0px; overflow: hidden; mso-hide: all; }
+        a { color: $primary_color; text-decoration: none; font-weight: 600; }
+        .button { display: inline-block; padding: 14px 28px; background-color: $primary_color; color: #ffffff !important; border-radius: 8px; font-weight: 600; margin-top: 25px; }
+        @media only screen and (max-width: 600px) {
+            .email-container { margin-top: 0; border-radius: 0; }
+            .email-body { padding: 30px 20px; }
+        }
+    </style>
+</head>
+<body>
+    <span class='preheader'>$preheader</span>
+    <div class='email-wrapper'>
+        <div class='email-container'>
+            <div class='email-header'>
+                " . ($logo_url ? "<img src='".esc_url($logo_url)."' alt='".esc_attr($site_name)."'>" : "<h1>".esc_html($site_name)."</h1>") . "
+                <p style='margin: 0; font-size: 16px; line-height: 1.5;'>
+                    <span style='font-weight: 400;'>Thank you for completing </span><b>The Sustainable Weight Loss and Fitness Consistency Audit</b>
+                </p>
+            </div>
+            <div class='email-body'>
+                $content
+            </div>
+            <div class='email-footer'>
+                <p>&copy; ".date('Y')." ".esc_html($site_name).". All rights reserved.</p>
+                <p>This report was generated based on your recent audit submission.</p>
+                <p><a href='".home_url()."'>Visit our Website</a></p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>";
 
         $result = wp_mail($to, $subject, $html_content, $headers);
 

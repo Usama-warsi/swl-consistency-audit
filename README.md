@@ -53,4 +53,4 @@ Check the **Activity Logs** tab to ensure reports are being delivered successful
 -   **Kit (ConvertKit)** account (optional, for CRM sync)
 
 ---
-Developed by **FlyWebSolutions**
+Developed by **Muhammad Usama Shaheen** Powered By **FlyWebSolutions**
