@@ -11,7 +11,10 @@ class SWL_Audit_Engine {
     public function __construct() {
         add_action('forminator_custom_form_submit_before_set_fields', [$this, 'handle_form_submission'], 10, 3);
         add_action('add_meta_boxes', [$this, 'add_report_meta_boxes']);
+        add_action('save_post', [$this, 'save_custom_editor_content']);
         add_action('wp_ajax_swl_send_to_kit', [$this, 'ajax_send_to_kit']);
+        add_action('wp_ajax_swl_preview_email', [$this, 'ajax_preview_email']);
+        add_action('wp_ajax_swl_send_test_email', [$this, 'ajax_send_test_email']);
         add_action('admin_enqueue_scripts', [$this, 'enqueue_admin_scripts']);
         
         // Debugging: Capture email failures
@@ -114,6 +117,30 @@ class SWL_Audit_Engine {
 
         // 7. Call to Action (Static)
         $content .= $this->get_content_block_by_slug('call-to-action') . '<br>';
+
+        // 8. Dynamic Placeholder Replacement
+        $content = $this->replace_placeholders($content, $data);
+
+        return $content;
+    }
+
+    /**
+     * Replace placeholders like {{field-name}} with actual values from submission data.
+     */
+    private function replace_placeholders($content, $data) {
+        if (empty($data)) return $content;
+
+        foreach ($data as $key => $value) {
+            $placeholder = '{{' . $key . '}}';
+            
+            // Handle array values (like checkboxes)
+            if (is_array($value)) {
+                $value = implode(', ', $value);
+            }
+
+            $content = str_replace($placeholder, (string)$value, $content);
+        }
+
         return $content;
     }
 
@@ -513,6 +540,28 @@ class SWL_Audit_Engine {
             'side',
             'high'
         );
+
+        // Content Block Actions (Sidebar)
+        add_meta_box(
+            'swl_block_actions',
+            __('Block Actions', 'twentytwentyone-child'),
+            [$this, 'render_block_actions_meta_box'],
+            'content_block',
+            'side',
+            'high'
+        );
+
+        // Custom HTML Editor (Main area)
+        foreach (['audit_report', 'content_block'] as $cpt) {
+            add_meta_box(
+                'swl_custom_editor',
+                __('HTML Content Editor', 'twentytwentyone-child'),
+                [$this, 'render_custom_editor_meta_box'],
+                $cpt,
+                'normal',
+                'high'
+            );
+        }
     }
 
     /**
@@ -555,24 +604,98 @@ class SWL_Audit_Engine {
                 <p>Once you are done editing the report, click the button below to send it to the user via Kit.</p>
             <?php endif; ?>
             
-            <button type="button" id="swl-send-to-kit" class="button button-primary" data-post-id="<?php echo $post->ID; ?>">
-                <?php echo $sent_date ? 'Resend to Kit' : 'Approve & Send to Kit'; ?>
-            </button>
+            <div style="display: flex; flex-direction: column; gap: 10px;">
+                <button type="button" id="swl-send-to-kit" class="button button-primary" data-post-id="<?php echo $post->ID; ?>">
+                    <?php echo $sent_date ? 'Resend to Kit' : 'Approve & Send to Kit'; ?>
+                </button>
+                <button type="button" id="swl-preview-email" class="button button-secondary" data-post-id="<?php echo $post->ID; ?>">
+                    <span class="dashicons dashicons-visibility" style="vertical-align: middle; font-size: 16px; margin-right: 4px;"></span> Preview Email
+                </button>
+            </div>
             <span id="swl-status-msg" style="display:block; margin-top:10px;"></span>
         </div>
         <?php
     }
 
+    public function render_block_actions_meta_box($post) {
+        ?>
+        <div class="swl-meta-box">
+            <p>Preview how this individual content block looks inside the email template.</p>
+            
+            <div class="swl-action-group">
+                <button type="button" id="swl-preview-email" class="button button-secondary full-width" data-post-id="<?php echo $post->ID; ?>">
+                    <span class="dashicons dashicons-visibility"></span> Preview Block in Email
+                </button>
+            </div>
+
+            <hr>
+
+            <p><strong>Send Test Email</strong></p>
+            <p class="description">Send this block to a specific email for testing.</p>
+            <div class="swl-action-group">
+                <input type="email" id="swl-test-email-address" class="widefat" placeholder="Enter email address..." style="margin-bottom: 8px;">
+                <button type="button" id="swl-send-test-email" class="button button-primary full-width" data-post-id="<?php echo $post->ID; ?>">
+                    <span class="dashicons dashicons-email-alt"></span> Send Test Email
+                </button>
+            </div>
+            <span id="swl-test-status-msg" style="display:block; margin-top:10px;"></span>
+        </div>
+        <?php
+    }
+
+    public function render_custom_editor_meta_box($post) {
+        // Output the specific HTML structure requested by the user
+        ?>
+        <div class="swl-editor-wrapper">
+            <textarea id="html-editor" style="width:100%; height:600px;"><?php echo esc_textarea($post->post_content); ?></textarea>
+            <input type="hidden" name="swl_post_content" id="content-editor" value="<?php echo esc_attr($post->post_content); ?>">
+            <div style="margin-top: 10px;">
+                <button type="button" id="saveToFile" class="button button-secondary">
+                    <span class="dashicons dashicons-download"></span> Download as HTML File
+                </button>
+            </div>
+        </div>
+        <?php
+    }
+
     /**
-     * Enqueue Admin Scripts for AJAX
+     * Save the content from the custom editor
+     */
+    public function save_custom_editor_content($post_id) {
+        if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
+        if (!current_user_can('edit_post', $post_id)) return;
+        if (!isset($_POST['swl_post_content'])) return;
+
+        // Update the post content with the value from our custom field
+        // We remove the action first to prevent infinite loop
+        remove_action('save_post', [$this, 'save_custom_editor_content']);
+        
+        wp_update_post([
+            'ID'           => $post_id,
+            'post_content' => $_POST['swl_post_content']
+        ]);
+
+        add_action('save_post', [$this, 'save_custom_editor_content']);
+    }
+
+    /**
+     * Enqueue Admin Scripts for AJAX and Custom Editor
      */
     public function enqueue_admin_scripts($hook) {
         global $typenow;
         
         if ('post.php' != $hook && 'post-new.php' != $hook) return;
-        if ($typenow !== 'audit_report') return;
+        if (!in_array($typenow, ['audit_report', 'content_block'])) return;
 
+        // TinyMCE 7 CDN
+        wp_enqueue_script('tinymce-7', 'https://cdn.tiny.cloud/1/hu0n7ybti9zfjdl7a22ehiyxjguhn0dpr8gtjxy5iejbbm76/tinymce/7/tinymce.min.js', [], null, false);
+        
+        wp_enqueue_style('swl-admin-css', SWL_AUDIT_URL . 'assets/admin.css', [], time());
         wp_enqueue_script('swl-admin-js', SWL_AUDIT_URL . 'assets/admin.js', ['jquery'], time(), true);
+        
+        // Custom Editor Initialization
+        wp_enqueue_script('swl-editor-js', SWL_AUDIT_URL . 'assets/swl-editor.js', ['tinymce-7'], time(), true);
+
         wp_localize_script('swl-admin-js', 'swl_ajax', [
             'ajax_url' => admin_url('admin-ajax.php'),
             'nonce'    => wp_create_nonce('swl_kit_nonce'),
@@ -621,15 +744,105 @@ class SWL_Audit_Engine {
     }
 
     /**
+     * AJAX handler for Email Preview
+     */
+    public function ajax_preview_email() {
+        check_ajax_referer('swl_kit_nonce', 'nonce');
+
+        $post_id = intval($_POST['post_id']);
+        if (!$post_id) wp_die('Invalid Post ID');
+
+        $post = get_post($post_id);
+        if (!$post || !in_array($post->post_type, ['audit_report', 'content_block'])) wp_die('Post not found');
+
+        $content = $post->post_content;
+
+        // Apply placeholder replacement
+        if ($post->post_type === 'audit_report') {
+            $data = get_post_meta($post_id, '_swl_submission_data', true);
+            if ($data) {
+                $content = $this->replace_placeholders($content, $data);
+            }
+        } else {
+            // Sample data for Content Block preview
+            $sample_data = [
+                'name-1'  => 'Tester Name',
+                'email-1' => 'tester@example.com',
+            ];
+            $content = $this->replace_placeholders($content, $sample_data);
+        }
+
+        $html = $this->get_report_email_html($content);
+        
+        echo $html;
+        exit;
+    }
+
+    /**
+     * AJAX handler for sending test emails
+     */
+    public function ajax_send_test_email() {
+        check_ajax_referer('swl_kit_nonce', 'nonce');
+
+        $post_id = intval($_POST['post_id']);
+        $to = sanitize_email($_POST['email']);
+
+        if (!$post_id || !$to) wp_send_json_error('Invalid data provided.');
+
+        $post = get_post($post_id);
+        if (!$post) wp_send_json_error('Post not found.');
+
+        $subject = "[TEST] " . $post->post_title;
+        $content = $post->post_content;
+
+        // Apply placeholder replacement
+        if ($post->post_type === 'audit_report') {
+            $data = get_post_meta($post_id, '_swl_submission_data', true);
+            if ($data) {
+                $content = $this->replace_placeholders($content, $data);
+            }
+        } else {
+            // Sample data for Content Block preview
+            $sample_data = [
+                'name-1'  => 'Tester Name',
+                'email-1' => 'tester@example.com',
+            ];
+            $content = $this->replace_placeholders($content, $sample_data);
+        }
+
+        $html = $this->get_report_email_html($content);
+
+        // Fetch sender settings
+        $name = get_option('swl_direct_email_sender_name', get_bloginfo('name'));
+        $from = get_option('swl_direct_email_sender_email', get_bloginfo('admin_email'));
+
+        add_filter('wp_mail_from', function() use ($from) { return $from; });
+        add_filter('wp_mail_from_name', function() use ($name) { return $name; });
+
+        $headers = [
+            'Content-Type: text/html; charset=UTF-8',
+            "From: $name <$from>"
+        ];
+
+        $result = wp_mail($to, $subject, $html, $headers);
+
+        remove_all_filters('wp_mail_from');
+        remove_all_filters('wp_mail_from_name');
+
+        if ($result) {
+            wp_send_json_success('Test email sent to ' . $to);
+        } else {
+            wp_send_json_error('Failed to send test email. Check your server mail configuration.');
+        }
+    }
+
+    /**
      * Send report directly from WordPress via wp_mail()
      */
     private function send_report_email_direct($to, $content) {
         $subject = get_option('swl_direct_email_subject', 'Your Consistency Audit Report');
         $name    = get_option('swl_direct_email_sender_name', get_bloginfo('name'));
         $from    = get_option('swl_direct_email_sender_email', get_bloginfo('admin_email'));
-
-        // Preheader for better inbox preview
-        $preheader = wp_trim_words(strip_tags($content), 20);
 
         // Add filters to force headers (Sometimes $headers array is ignored by strict servers)
         add_filter('wp_mail_from', function() use ($from) { return $from; });
@@ -639,6 +852,26 @@ class SWL_Audit_Engine {
             'Content-Type: text/html; charset=UTF-8',
             "From: $name <$from>"
         ];
+
+        $html_content = $this->get_report_email_html($content);
+
+        $result = wp_mail($to, $subject, $html_content, $headers);
+
+        // Remove filters after sending to avoid affecting other emails
+        remove_all_filters('wp_mail_from');
+        remove_all_filters('wp_mail_from_name');
+
+        return $result;
+    }
+
+    /**
+     * Generate the full HTML for the report email
+     */
+    private function get_report_email_html($content) {
+        $subject = get_option('swl_direct_email_subject', 'Your Consistency Audit Report');
+        
+        // Preheader for better inbox preview
+        $preheader = wp_trim_words(strip_tags($content), 20);
 
         // Logic to fetch Global Colors from WordPress (Block Editor / Global Styles)
         $palette = function_exists('wp_get_global_settings') ? wp_get_global_settings(['color', 'palette']) : [];
@@ -669,7 +902,7 @@ class SWL_Audit_Engine {
         $site_name = get_bloginfo('name');
 
         // Wrap content in a premium HTML structure
-        $html_content = "
+        return "
 <!DOCTYPE html>
 <html lang='en'>
 <head>
@@ -719,14 +952,6 @@ class SWL_Audit_Engine {
     </div>
 </body>
 </html>";
-
-        $result = wp_mail($to, $subject, $html_content, $headers);
-
-        // Remove filters after sending to avoid affecting other emails
-        remove_all_filters('wp_mail_from');
-        remove_all_filters('wp_mail_from_name');
-
-        return $result;
     }
 
     /**

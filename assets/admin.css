@@ -1,0 +1,51 @@
+/* Admin styles for SWL Consistency Audit */
+
+.swl-meta-box {
+    padding: 10px 0;
+}
+
+.swl-meta-box div[style*="flex"] {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+#swl-preview-email {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+#swl-preview-email .dashicons {
+    margin-right: 5px;
+}
+
+/* Spinner Animation */
+@keyframes swl-spin {
+    from {
+        transform: rotate(0deg);
+    }
+
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.swl-spin {
+    animation: swl-spin 2s linear infinite;
+    display: inline-block;
+}
+
+.swl-action-group {
+    margin: 10px 0;
+}
+
+.full-width {
+    width: 100%;
+}
+
+hr {
+    border: none;
+    border-top: 1px solid #dcdcde;
+    margin: 15px 0;
+}
