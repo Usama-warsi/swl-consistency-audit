@@ -1,0 +1,112 @@
+/* Admin styles for SWL Consistency Audit */
+
+.swl-meta-box {
+    padding: 10px 0;
+}
+
+.swl-meta-box div[style*="flex"] {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+#swl-preview-email {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+#swl-preview-email .dashicons {
+    margin-right: 5px;
+}
+
+/* Spinner Animation */
+@keyframes swl-spin {
+    from {
+        transform: rotate(0deg);
+    }
+
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.swl-spin {
+    animation: swl-spin 2s linear infinite;
+    display: inline-block;
+}
+
+.swl-action-group {
+    margin: 10px 0;
+}
+
+.full-width {
+    width: 100%;
+}
+
+hr {
+    border: none;
+    border-top: 1px solid #dcdcde;
+    margin: 15px 0;
+}
+
+/* Layout Builder Styles */
+.swl-sortable-list {
+    min-height: 50px;
+}
+
+.swl-sortable-placeholder {
+    border: 1px dashed #bbb;
+    background: #fdfdfd;
+    height: 45px;
+    margin-bottom: 8px;
+}
+
+.swl-layout-item {
+    background: #f9f9f9;
+    border: 1px solid #ddd;
+    margin-bottom: 8px;
+    cursor: move;
+    transition: background 0.2s ease;
+    border-radius: 4px;
+    box-sizing: border-box;
+}
+
+.swl-layout-item:hover {
+    background: #f0f0f0 !important;
+}
+
+.swl-layout-item.ui-sortable-helper {
+    box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+    opacity: 0.9;
+}
+
+.swl-layout-active .swl-layout-item {
+    border-radius: 4px;
+    display: flex !important;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 15px !important;
+    width: 100%;
+    box-sizing: border-box;
+    font-size: 14px;
+}
+
+.swl-layout-available .swl-layout-item {
+    border-radius: 4px;
+    font-size: 13px;
+    padding: 8px !important;
+}
+
+.swl-remove-block-btn:hover {
+    color: #f00 !important;
+}
+
+.swl-layout-available h5 {
+    margin: 15px 0 10px 0;
+    font-size: 14px;
+}
+
+.swl-layout-section h3 {
+    margin-bottom: 5px;
+}

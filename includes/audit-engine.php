@@ -11,7 +11,13 @@ class SWL_Audit_Engine {
     public function __construct() {
         add_action('forminator_custom_form_submit_before_set_fields', [$this, 'handle_form_submission'], 10, 3);
         add_action('add_meta_boxes', [$this, 'add_report_meta_boxes']);
+        add_action('save_post', [$this, 'save_custom_editor_content']);
         add_action('wp_ajax_swl_send_to_kit', [$this, 'ajax_send_to_kit']);
+        add_action('wp_ajax_swl_preview_email', [$this, 'ajax_preview_email']);
+        add_action('wp_ajax_swl_send_test_email', [$this, 'ajax_send_test_email']);
+        add_action('wp_ajax_swl_save_report_layout', [$this, 'ajax_save_report_layout']);
+        add_action('wp_ajax_swl_get_form_fields', [$this, 'ajax_get_form_fields']);
+        add_action('wp_ajax_swl_regenerate_report', [$this, 'ajax_regenerate_report']);
         add_action('admin_enqueue_scripts', [$this, 'enqueue_admin_scripts']);
         
         // Debugging: Capture email failures
@@ -53,6 +59,16 @@ class SWL_Audit_Engine {
      * Handle Forminator submission and create a draft report.
      */
     public function handle_form_submission($entry, $form_id, $field_data_array) {
+        // Enforce Trigger Form check if configured
+        $trigger_form_full = get_option('swl_trigger_form');
+        if (!empty($trigger_form_full)) {
+            $parts = explode(':', $trigger_form_full);
+            $trigger_id = isset($parts[1]) ? $parts[1] : '';
+            if ($form_id != $trigger_id) {
+                return; // Not the trigger form
+            }
+        }
+
         $submission_data = [];
         foreach ($field_data_array as $field) {
             $submission_data[$field['name']] = $field['value'];
@@ -81,39 +97,149 @@ class SWL_Audit_Engine {
     private function assemble_report($data) {
         $content = '';
 
-        // 1. Intro#1 (Static)
-        $content .= $this->get_content_block_by_slug('report-intro') . '<br>';
+        $layout = get_option('swl_report_layout');
+        
+        if (empty($layout)) {
+            // Default fallback if no layout is saved
+            $layout = [
+                ['id' => 'slug:report-intro', 'type' => 'static'],
+                ['id' => 'dynamic:x_blocks', 'type' => 'dynamic'],
+                ['id' => 'slug:connecting-text', 'type' => 'static'],
+                ['id' => 'dynamic:s_blocks', 'type' => 'dynamic'],
+                ['id' => 'slug:concluding-text', 'type' => 'static'],
+                ['id' => 'slug:report-outro', 'type' => 'static'],
+                ['id' => 'slug:call-to-action', 'type' => 'static'],
+            ];
+        }
 
-        // 2. Behavioral Traps Section (X1-X6) - UPDATED: Highest Hit Logic
-        $x_blocks = $this->get_x_blocks($data);
-        if (!empty($x_blocks)) {
-            $content .= '<h2>Your Behavioural Barriers</h2>';
-            foreach ($x_blocks as $block) {
-                $content .= $this->get_content_block_by_slug($block) . '<br>';
+        foreach ($layout as $block) {
+            $id = $block['id'];
+            $type = $block['type'];
+            $conditions = isset($block['conditions']) ? $block['conditions'] : [];
+
+            // Skip if conditions are defined but not met
+            if (!$this->evaluate_conditions($conditions, $data)) {
+                continue;
+            }
+
+            if ($type === 'static') {
+                $slug = str_replace('slug:', '', $id);
+                $content .= $this->get_content_block_by_slug($slug);
+            } elseif ($type === 'dynamic') {
+                if ($id === 'dynamic:x_blocks') {
+                    $x_blocks = $this->get_x_blocks($data);
+                    if (!empty($x_blocks)) {
+                        $content .= '<h2>Your Behavioural Barriers</h2>';
+                        foreach ($x_blocks as $x_block) {
+                            $content .= $this->get_content_block_by_slug($x_block) . '<br>';
+                        }
+                    }
+                } elseif ($id === 'dynamic:s_blocks') {
+                    $s_blocks = $this->get_s_blocks($data);
+                    if (!empty($s_blocks)) {
+                        $content .= $this->get_content_block_by_slug('story-intro') . '<br>';
+                        foreach ($s_blocks as $s_block) {
+                            $content .= $this->get_content_block_by_slug($s_block) . '<br>';
+                        }
+                        $content .= $this->get_content_block_by_slug('story-summary') . '<br>';
+                    }
+                }
+            }
+        }
+        
+        // Final Dynamic Placeholder Replacement
+        $content = $this->replace_placeholders($content, $data);
+
+        return $content;
+    }
+
+    /**
+     * Evaluate block visibility conditions against submission data.
+     */
+    private function evaluate_conditions($conditions, $data) {
+        if (empty($conditions)) return true;
+
+        // Extract relation and rules from new structure, or migrate from old array structure
+        $relation = 'all';
+        $rules = [];
+
+        if (isset($conditions['rules'])) {
+            $rules = $conditions['rules'];
+            $relation = isset($conditions['relation']) ? $conditions['relation'] : 'all';
+        } else {
+            // Backward compatibility for old array-only format
+            $rules = $conditions;
+        }
+
+        if (empty($rules)) return true;
+
+        $matches_count = 0;
+        $total_rules = count($rules);
+
+        foreach ($rules as $rule) {
+            $field = isset($rule['field']) ? $rule['field'] : '';
+            $operator = isset($rule['operator']) ? $rule['operator'] : 'equals';
+            $value = isset($rule['value']) ? $rule['value'] : '';
+            $submission_value = isset($data[$field]) ? $data[$field] : '';
+
+            $match = false;
+            switch ($operator) {
+                case 'equals':
+                    if (is_array($value)) {
+                        $match = in_array($submission_value, $value);
+                        if (!$match && is_array($submission_value)) {
+                            $match = !empty(array_intersect($submission_value, $value));
+                        }
+                    } else {
+                        $match = ($submission_value == $value);
+                    }
+                    break;
+                case 'not_equals':
+                    if (is_array($value)) {
+                        $match = !in_array($submission_value, $value);
+                    } else {
+                        $match = ($submission_value != $value);
+                    }
+                    break;
+                case 'contains':
+                    $match = (stripos((string)$submission_value, (string)$value) !== false);
+                    break;
+                case 'is_empty':
+                    $match = empty($submission_value);
+                    break;
+                case 'is_not_empty':
+                    $match = !empty($submission_value);
+                    break;
+            }
+
+            if ($match) {
+                $matches_count++;
+                if ($relation === 'any') return true; // Found one match, OR logic met
+            } else {
+                if ($relation === 'all') return false; // Found one fail, AND logic failed
             }
         }
 
-        // 3. Connecting Text (Static)
-        $content .= $this->get_content_block_by_slug('connecting-text') . '<br>';
+        return ($relation === 'all') ? ($matches_count === $total_rules) : ($matches_count > 0);
+    }
 
-        // 4. Story Section (Story Intro + S1-S11 + Story Summary)
-        $s_blocks = $this->get_s_blocks($data);
-        if (!empty($s_blocks)) {
-            $content .= $this->get_content_block_by_slug('story-intro') . '<br>';
-            foreach ($s_blocks as $block) {
-                $content .= $this->get_content_block_by_slug($block) . '<br>';
+    /**
+     * Replace placeholders like {{field-name}} with actual values from submission data.
+     */
+    private function replace_placeholders($content, $data) {
+        if (empty($data)) return $content;
+
+        foreach ($data as $key => $value) {
+            $placeholder = '{{' . $key . '}}';
+            
+            // Handle array values (like checkboxes)
+            if (is_array($value)) {
+                $value = implode(', ', $value);
             }
-            $content .= $this->get_content_block_by_slug('story-summary') . '<br>';
+
+            $content = str_replace($placeholder, (string)$value, $content);
         }
 
-        // 5. Concluding Text (Manual placeholder)
-        // Client creates this manually upon review.
-        $content .= $this->get_content_block_by_slug('concluding-text') . '<br>';
-        // 6. Final Outro (Static)
-        $content .= $this->get_content_block_by_slug('report-outro') . '<br>';
-
-        // 7. Call to Action (Static)
-        $content .= $this->get_content_block_by_slug('call-to-action') . '<br>';
         return $content;
     }
 
@@ -495,24 +621,28 @@ class SWL_Audit_Engine {
      */
     public function add_report_meta_boxes() {
         // Summary of Responses (Above content)
-        add_meta_box(
-            'swl_summary_of_responses',
-            __('Summary of Responses', 'twentytwentyone-child'),
-            [$this, 'render_summary_of_responses_meta_box'],
-            'audit_report',
-            'normal',
-            'high'
-        );
+        add_meta_box('swl_summary_of_responses', __('Summary of Responses', 'twentytwentyone-child'), [$this, 'render_summary_of_responses_meta_box'], 'audit_report', 'normal', 'high');
 
         // Report Actions (Sidebar)
-        add_meta_box(
-            'swl_report_actions',
-            __('Report Actions', 'twentytwentyone-child'),
-            [$this, 'render_report_actions_meta_box'],
-            'audit_report',
-            'side',
-            'high'
-        );
+        add_meta_box('swl_report_actions', __('Report Actions', 'twentytwentyone-child'), [$this, 'render_report_actions_meta_box'], 'audit_report', 'side', 'high');
+
+        // Content Block Actions (Sidebar)
+        add_meta_box('swl_block_actions', __('Block Actions', 'twentytwentyone-child'), [$this, 'render_block_actions_meta_box'], 'content_block', 'side', 'high');
+
+        // Available Field Variables (Sidebar for Content Blocks)
+        add_meta_box('swl_content_block_variables', 'Available Field Variables', [$this, 'render_content_block_variables_meta_box'], 'content_block', 'side', 'high');
+
+        // Custom HTML Editor (Main area)
+        foreach (['audit_report', 'content_block'] as $cpt) {
+            add_meta_box(
+                'swl_custom_editor',
+                __('HTML Content Editor', 'twentytwentyone-child'),
+                [$this, 'render_custom_editor_meta_box'],
+                $cpt,
+                'normal',
+                'high'
+            );
+        }
     }
 
     /**
@@ -555,35 +685,159 @@ class SWL_Audit_Engine {
                 <p>Once you are done editing the report, click the button below to send it to the user via Kit.</p>
             <?php endif; ?>
             
-            <button type="button" id="swl-send-to-kit" class="button button-primary" data-post-id="<?php echo $post->ID; ?>">
-                <?php echo $sent_date ? 'Resend to Kit' : 'Approve & Send to Kit'; ?>
-            </button>
+            <div style="display: flex; flex-direction: column; gap: 10px;">
+                <button type="button" id="swl-send-to-kit" class="button button-primary" data-post-id="<?php echo $post->ID; ?>">
+                    <?php echo $sent_date ? 'Resend to Kit' : 'Approve & Send to Kit'; ?>
+                </button>
+                <button type="button" id="swl-preview-email" class="button button-secondary" data-post-id="<?php echo $post->ID; ?>">
+                    <span class="dashicons dashicons-visibility" style="vertical-align: middle; font-size: 16px; margin-right: 4px;"></span> Preview Email
+                </button>
+                <hr style="margin: 10px 0; border: none; border-top: 1px solid #eee;">
+                <p class="description">This will re-assemble the report with the latest content blocks and layout settings. <strong>Warning:</strong> Any manual edits to the content below will be overwritten.</p>
+                <button type="button" id="swl-regenerate-report" class="button button-secondary full-width" data-post-id="<?php echo $post->ID; ?>">
+                    <span class="dashicons dashicons-update"></span> Regenerate Report Content
+                </button>
+            </div>
             <span id="swl-status-msg" style="display:block; margin-top:10px;"></span>
         </div>
         <?php
     }
 
+    public function render_block_actions_meta_box($post) {
+        ?>
+        <div class="swl-meta-box">
+            <p><strong>Send Test Email</strong></p>
+            <p class="description">Send this block to a specific email for testing.</p>
+            <div class="swl-action-group">
+                <input type="email" id="swl-test-email-address" class="widefat" placeholder="Enter email address..." style="margin-bottom: 8px;">
+                <button type="button" id="swl-send-test-email" class="button button-primary full-width" data-post-id="<?php echo $post->ID; ?>">
+                    <span class="dashicons dashicons-email-alt"></span> Send Test Email
+                </button>
+            </div>
+            <span id="swl-test-status-msg" style="display:block; margin-top:10px;"></span>
+        </div>
+        <?php
+    }
+
     /**
-     * Enqueue Admin Scripts for AJAX
+     * Render the Available Field Variables metabox for Content Blocks
+     */
+    public function render_content_block_variables_meta_box($post) {
+        $trigger_form = get_option('swl_trigger_form');
+        
+        echo '<p class="description">Use these placeholders in your content. They will be replaced with actual user data when the report is assembled.</p>';
+        echo '<hr>';
+
+        if (!$trigger_form) {
+            echo '<p style="color:#d63638;"><strong>Note:</strong> No Trigger Form selected in settings. Go to <a href="' . admin_url('admin.php?page=swl-audit-settings') . '">General Settings</a> to select one.</p>';
+            return;
+        }
+
+        $form_id = str_replace('forminator:', '', $trigger_form);
+        if (class_exists('Forminator_API')) {
+            $fields = Forminator_API::get_form_fields($form_id);
+            if (!empty($fields)) {
+                echo '<ul style="margin-top:10px; max-height:300px; overflow-y:auto; padding-right:5px; list-style:none; margin-left:0; padding-left:0;">';
+                foreach ($fields as $field) {
+                    $slug = $field->slug;
+                    
+                    // Correct label retrieval
+                    $label = isset($field->title) ? $field->title : '';
+                    if (empty($label) && isset($field->raw['field_label'])) {
+                        $label = $field->raw['field_label'];
+                    }
+                    if (empty($label)) {
+                        $label = $field->slug;
+                    }
+
+                    echo '<li style="margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid #eee;">';
+                    echo '<code style="display:block; margin-bottom:4px; font-weight:bold; cursor:pointer; background:#f0f0f1; padding:2px 4px; border-radius:3px;" onclick="navigator.clipboard.writeText(\'{{' . esc_attr($slug) . '}}\'); alert(\'Copied: {{' . esc_attr($slug) . '}}\');" title="Click to copy">{{' . esc_html($slug) . '}}</code>';
+                    echo '<span class="description" style="font-size:11px;">' . esc_html($label) . '</span>';
+                    echo '</li>';
+                }
+                echo '</ul>';
+                echo '<p class="description" style="font-size:10px; margin-top:15px;">Click a code block to copy the variable.</p>';
+            } else {
+                echo '<p>No fields found for the selected form.</p>';
+            }
+        } else {
+            echo '<p>Forminator API not found.</p>';
+        }
+    }
+
+    public function render_custom_editor_meta_box($post) {
+        // Output the specific HTML structure requested by the user
+        ?>
+        <div class="swl-editor-wrapper">
+            <textarea id="html-editor" style="width:100%; height:600px;"><?php echo esc_textarea($post->post_content); ?></textarea>
+            <input type="hidden" name="swl_post_content" id="content-editor" value="<?php echo esc_attr($post->post_content); ?>">
+            <div style="margin-top: 10px;">
+                <button type="button" id="saveToFile" class="button button-secondary">
+                    <span class="dashicons dashicons-download"></span> Download as HTML File
+                </button>
+            </div>
+        </div>
+        <?php
+    }
+
+    /**
+     * Save the content from the custom editor
+     */
+    public function save_custom_editor_content($post_id) {
+        if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) return;
+        if (!current_user_can('edit_post', $post_id)) return;
+        if (!isset($_POST['swl_post_content'])) return;
+
+        // Update the post content with the value from our custom field
+        // We remove the action first to prevent infinite loop
+        remove_action('save_post', [$this, 'save_custom_editor_content']);
+        
+        wp_update_post([
+            'ID'           => $post_id,
+            'post_content' => $_POST['swl_post_content']
+        ]);
+
+        add_action('save_post', [$this, 'save_custom_editor_content']);
+    }
+
+    /**
+     * Enqueue Admin Scripts for AJAX and Custom Editor
      */
     public function enqueue_admin_scripts($hook) {
         global $typenow;
         
-        if ('post.php' != $hook && 'post-new.php' != $hook) return;
-        if ($typenow !== 'audit_report') return;
+        if ('post.php' != $hook && 'post-new.php' != $hook && 'toplevel_page_swl-audit-settings' != $hook) return;
+        
+        if (in_array($typenow, ['audit_report', 'content_block']) || $hook === 'toplevel_page_swl-audit-settings') {
+            wp_enqueue_style('swl-admin-css', SWL_AUDIT_URL . 'assets/admin.css', [], time());
+            wp_enqueue_script('swl-admin-js', SWL_AUDIT_URL . 'assets/admin.js', ['jquery'], time(), true);
+            
+            wp_localize_script('swl-admin-js', 'swl_ajax', [
+                'ajax_url'     => wp_make_link_relative(admin_url('admin-ajax.php')),
+                'nonce'        => wp_create_nonce('swl-audit-nonce'),
+                'trigger_form' => get_option('swl_trigger_form')
+            ]);
+        }
 
-        wp_enqueue_script('swl-admin-js', SWL_AUDIT_URL . 'assets/admin.js', ['jquery'], time(), true);
-        wp_localize_script('swl-admin-js', 'swl_ajax', [
-            'ajax_url' => admin_url('admin-ajax.php'),
-            'nonce'    => wp_create_nonce('swl_kit_nonce'),
-        ]);
+        // Load layout JS for the report layout tab AND for the individual report editor (for regeneration)
+        if (($hook === 'toplevel_page_swl-audit-settings' && isset($_GET['tab']) && $_GET['tab'] === 'layout') || ($typenow === 'audit_report' && ($hook === 'post.php' || $hook === 'post-new.php'))) {
+            wp_enqueue_script('jquery-ui-sortable');
+            wp_enqueue_script('swl-layout-js', SWL_AUDIT_URL . 'assets/admin-layout.js', ['jquery', 'jquery-ui-sortable'], time(), true);
+        }
+
+        if (in_array($typenow, ['audit_report', 'content_block'])) {
+            // TinyMCE 7 CDN
+            wp_enqueue_script('tinymce-7', 'https://cdn.tiny.cloud/1/hu0n7ybti9zfjdl7a22ehiyxjguhn0dpr8gtjxy5iejbbm76/tinymce/7/tinymce.min.js', [], null, false);
+            // Custom Editor Initialization
+            wp_enqueue_script('swl-editor-js', SWL_AUDIT_URL . 'assets/swl-editor.js', ['tinymce-7'], time(), true);
+        }
     }
 
     /**
      * AJAX handler for sending to Kit
      */
     public function ajax_send_to_kit() {
-        check_ajax_referer('swl_kit_nonce', 'nonce');
+        check_ajax_referer('swl-audit-nonce', 'nonce');
 
         $post_id = intval($_POST['post_id']);
         if (!$post_id) wp_send_json_error('Invalid Post ID');
@@ -621,6 +875,190 @@ class SWL_Audit_Engine {
     }
 
     /**
+     * AJAX handler for Email Preview
+     */
+    public function ajax_preview_email() {
+        check_ajax_referer('swl-audit-nonce', 'nonce');
+
+        $post_id = intval($_POST['post_id']);
+        if (!$post_id) wp_die('Invalid Post ID');
+
+        $post = get_post($post_id);
+        if (!$post || !in_array($post->post_type, ['audit_report', 'content_block'])) wp_die('Post not found');
+
+        $content = $post->post_content;
+
+        // Apply placeholder replacement
+        if ($post->post_type === 'audit_report') {
+            $data = get_post_meta($post_id, '_swl_submission_data', true);
+            if ($data) {
+                $content = $this->replace_placeholders($content, $data);
+            }
+        } else {
+            // Sample data for Content Block preview
+            $sample_data = [
+                'name-1'  => 'Tester Name',
+                'email-1' => 'tester@example.com',
+            ];
+            $content = $this->replace_placeholders($content, $sample_data);
+        }
+
+        $html = $this->get_report_email_html($content);
+        
+        echo $html;
+        exit;
+    }
+
+    /**
+     * AJAX handler for sending test emails
+     */
+    public function ajax_send_test_email() {
+        check_ajax_referer('swl-audit-nonce', 'nonce');
+
+        $post_id = intval($_POST['post_id']);
+        $to = sanitize_email($_POST['email']);
+
+        if (!$post_id || !$to) wp_send_json_error('Invalid data provided.');
+
+        $post = get_post($post_id);
+        if (!$post) wp_send_json_error('Post not found.');
+
+        $subject = "[TEST] " . $post->post_title;
+        $content = $post->post_content;
+
+        // Apply placeholder replacement
+        if ($post->post_type === 'audit_report') {
+            $data = get_post_meta($post_id, '_swl_submission_data', true);
+            if ($data) {
+                $content = $this->replace_placeholders($content, $data);
+            }
+        } else {
+            // Sample data for Content Block preview
+            $sample_data = [
+                'name-1'  => 'Tester Name',
+                'email-1' => 'tester@example.com',
+            ];
+            $content = $this->replace_placeholders($content, $sample_data);
+        }
+
+        $html = $this->get_report_email_html($content);
+
+        // Fetch sender settings
+        $name = get_option('swl_direct_email_sender_name', get_bloginfo('name'));
+        $from = get_option('swl_direct_email_sender_email', get_bloginfo('admin_email'));
+
+        add_filter('wp_mail_from', function() use ($from) { return $from; });
+        add_filter('wp_mail_from_name', function() use ($name) { return $name; });
+
+        $headers = [
+            'Content-Type: text/html; charset=UTF-8',
+            "From: $name <$from>"
+        ];
+
+        $result = wp_mail($to, $subject, $html, $headers);
+
+        remove_all_filters('wp_mail_from');
+        remove_all_filters('wp_mail_from_name');
+
+        if ($result) {
+            wp_send_json_success('Test email sent to ' . $to);
+        } else {
+            wp_send_json_error('Failed to send test email. Check your server mail configuration.');
+        }
+    }
+
+    /**
+     * AJAX handler for saving report layout
+     */
+    public function ajax_save_report_layout() {
+        if (!check_ajax_referer('swl-audit-nonce', 'nonce', false)) {
+            error_log('SWL Layout Save: Nonce check failed.');
+            wp_send_json_error('Security check failed (Invalid nonce). Please refresh the page.');
+        }
+
+        if (!current_user_can('manage_options')) {
+            error_log('SWL Layout Save: Unauthorized access attempt.');
+            wp_send_json_error('Unauthorized');
+        }
+
+        $layout_raw = isset($_POST['layout']) ? $_POST['layout'] : '';
+        $layout = json_decode(stripslashes($layout_raw), true);
+        
+        if (!is_array($layout)) {
+            error_log('SWL Layout Save: Invalid layout data format. Raw: ' . $layout_raw);
+            wp_send_json_error('Invalid layout data format.');
+        }
+        
+        // Basic validation and sanitization
+        $sanitized_layout = [];
+        foreach ($layout as $block) {
+            $sanitized_layout[] = [
+                'id'         => sanitize_text_field($block['id']),
+                'label'      => sanitize_text_field($block['label']),
+                'type'       => sanitize_text_field($block['type']),
+                'conditions' => isset($block['conditions']) ? $block['conditions'] : []
+            ];
+        }
+
+        $updated = update_option('swl_report_layout', $sanitized_layout);
+        
+        // update_option returns false if value is the same, so we don't necessarily error if false
+        wp_send_json_success('Layout saved.');
+    }
+
+    /**
+     * AJAX handler to get form fields for the condition builder
+     */
+    public function ajax_get_form_fields() {
+        check_ajax_referer('swl-audit-nonce', 'nonce');
+        
+        $form_id_full = isset($_POST['form_id']) ? sanitize_text_field($_POST['form_id']) : '';
+        if (empty($form_id_full)) wp_send_json_error('No form selected');
+
+        $parts = explode(':', $form_id_full);
+        $type = $parts[0];
+        $id = isset($parts[1]) ? $parts[1] : '';
+        
+        if ($type !== 'forminator') wp_send_json_error('Unsupported form type');
+        if (!class_exists('Forminator_API')) wp_send_json_error('Forminator not active');
+
+        $fields = Forminator_API::get_form_fields($id);
+        $result = [];
+
+        if (!empty($fields)) {
+            foreach ($fields as $field) {
+                $title = isset($field->title) ? $field->title : '';
+                if (empty($title) && isset($field->raw['field_label'])) {
+                    $title = $field->raw['field_label'];
+                }
+                if (empty($title)) {
+                    $title = $field->slug;
+                }
+
+                $field_data = [
+                    'slug'  => $field->slug,
+                    'title' => $title,
+                    'type'  => $field->type,
+                    'options' => []
+                ];
+
+                if (isset($field->raw['options'])) {
+                    foreach ($field->raw['options'] as $opt) {
+                        $field_data['options'][] = [
+                            'label' => $opt['label'],
+                            'value' => $opt['value']
+                        ];
+                    }
+                }
+
+                $result[] = $field_data;
+            }
+        }
+
+        wp_send_json_success($result);
+    }
+
+    /**
      * Send report directly from WordPress via wp_mail()
      */
     private function send_report_email_direct($to, $content) {
@@ -637,11 +1075,7 @@ class SWL_Audit_Engine {
             "From: $name <$from>"
         ];
 
-        // Wrap content in a basic HTML structure for better email compatibility
-        $html_content = "
-        <div style='font-family: sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto;'>
-            $content
-        </div>";
+        $html_content = $this->get_report_email_html($content);
 
         $result = wp_mail($to, $subject, $html_content, $headers);
 
@@ -650,6 +1084,96 @@ class SWL_Audit_Engine {
         remove_all_filters('wp_mail_from_name');
 
         return $result;
+    }
+
+    /**
+     * Generate the full HTML for the report email
+     */
+    private function get_report_email_html($content) {
+        $subject = get_option('swl_direct_email_subject', 'Your Consistency Audit Report');
+        
+        // Preheader for better inbox preview
+        $preheader = wp_trim_words(strip_tags($content), 20);
+
+        // Logic to fetch Global Colors from WordPress (Block Editor / Global Styles)
+        $palette = function_exists('wp_get_global_settings') ? wp_get_global_settings(['color', 'palette']) : [];
+        $theme_palette = isset($palette['theme']) ? $palette['theme'] : [];
+        $custom_palette = isset($palette['custom']) ? $palette['custom'] : [];
+        $all_colors = array_merge($theme_palette, $custom_palette);
+
+        // Helper to find color by slug
+        $find_color = function($slug, $fallback) use ($all_colors) {
+            foreach ($all_colors as $color) {
+                if (isset($color['slug']) && $color['slug'] === $slug) return $color['color'];
+            }
+            return $fallback;
+        };
+
+        // Standard WordPress admin color palette as fallback
+        $primary_color   = $find_color('primary', '#2271b1'); // Try 'primary' slug else WP Blue
+        $bg_color       = '#f0f0f1'; // WP Background
+        $header_bg      = '#fff'; // User requested light background for dark logo
+        $container_bg   = '#ffffff';
+        $text_color      = '#1d2327'; // WP Text
+        $muted_color     = '#646970'; // WP Muted Text
+        $border_color    = '#dcdcde'; // WP Border
+
+        // Fetch Site Logo
+        $logo_id = get_theme_mod('custom_logo');
+        $logo_url = $logo_id ? wp_get_attachment_image_url($logo_id, 'full') : '';
+        $site_name = get_bloginfo('name');
+
+        // Wrap content in a premium HTML structure
+        return "
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+    <meta charset='UTF-8'>
+    <meta name='viewport' content='width=device-width, initial-scale=1.0'>
+    <title>$subject</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap');
+        body { margin: 0; padding: 0; background-color: $bg_color; font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+        .email-wrapper { width: 100%; table-layout: fixed; background-color: $bg_color; padding-bottom: 40px; }
+        .email-container { max-width: 600px; margin: 0 auto; background-color: $container_bg; border-radius: 12px; overflow: hidden; margin-top: 40px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
+        .email-header { background-color: $header_bg; padding: 45px 30px; text-align: center; color: $text_color; border-bottom: 1px solid $border_color; }
+        .email-header img { max-width: 200px; height: auto; margin-bottom: 25px; }
+        .email-header h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -0.5px; }
+        .email-body { padding: 40px 35px; line-height: 1.7; color: $text_color; font-size: 16px; }
+        .email-body h2 { color: $primary_color; font-size: 20px; margin-top: 30px; margin-bottom: 15px; border-bottom: 2px solid $bg_color; padding-bottom: 8px; }
+        .email-footer { text-align: center; padding: 30px; font-size: 13px; color: $muted_color; }
+        .email-footer p { margin: 5px 0; }
+        .preheader { display: none; max-height: 0px; overflow: hidden; mso-hide: all; }
+        a { color: $primary_color; text-decoration: none; font-weight: 600; }
+        .button { display: inline-block; padding: 14px 28px; background-color: $primary_color; color: #ffffff !important; border-radius: 8px; font-weight: 600; margin-top: 25px; }
+        @media only screen and (max-width: 600px) {
+            .email-container { margin-top: 0; border-radius: 0; }
+            .email-body { padding: 30px 20px; }
+        }
+    </style>
+</head>
+<body>
+    <span class='preheader'>$preheader</span>
+    <div class='email-wrapper'>
+        <div class='email-container'>
+            <div class='email-header'>
+                " . ($logo_url ? "<img src='".esc_url($logo_url)."' alt='".esc_attr($site_name)."'>" : "<h1>".esc_html($site_name)."</h1>") . "
+                <p style='margin: 0; font-size: 16px; line-height: 1.5;'>
+                    <span style='font-weight: 400;'>Thank you for completing </span><b>The Sustainable Weight Loss and Fitness Consistency Audit</b>
+                </p>
+            </div>
+            <div class='email-body'>
+                $content
+            </div>
+            <div class='email-footer'>
+                <p>&copy; ".date('Y')." ".esc_html($site_name).". All rights reserved.</p>
+                <p>This report was generated based on your recent audit submission.</p>
+                <p><a href='".home_url()."'>Visit our Website</a></p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>";
     }
 
     /**
@@ -759,6 +1283,39 @@ class SWL_Audit_Engine {
                 'email'      => $email
             ]),
             'data_format' => 'body'
+        ]);
+    }
+
+    /**
+     * AJAX: Regenerate report content for an existing report.
+     */
+    public function ajax_regenerate_report() {
+        check_ajax_referer('swl-audit-nonce', 'nonce');
+        
+        $post_id = isset($_POST['post_id']) ? intval($_POST['post_id']) : 0;
+        if (!$post_id) wp_send_json_error('Invalid post ID');
+
+        $submission_data = get_post_meta($post_id, '_swl_submission_data', true);
+        if (!$submission_data) {
+            wp_send_json_error('No submission data found for this report. Cannot regenerate.');
+        }
+
+        // Re-assemble the report using the original submission data and current layout/blocks
+        $new_content = $this->assemble_report($submission_data);
+
+        // Update the post content
+        $updated = wp_update_post([
+            'ID'           => $post_id,
+            'post_content' => $new_content
+        ]);
+
+        if (is_wp_error($updated)) {
+            wp_send_json_error('Failed to update report content: ' . $updated->get_error_message());
+        }
+
+        wp_send_json_success([
+            'message' => 'Report content regenerated successfully.',
+            'content' => $new_content
         ]);
     }
 }
